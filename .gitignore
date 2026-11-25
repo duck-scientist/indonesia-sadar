@@ -1,0 +1,19 @@
+# Python cache & environment
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.hf_cache/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Temporary / debug files
+debug_*.png
+
+# Diagnostik
+_diag_*.json
+Processing/diag_retweeters.py
