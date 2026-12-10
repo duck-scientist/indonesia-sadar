@@ -1,6 +1,6 @@
 # Analisis Jaringan Sosial & Sentimen Gerakan `#IndonesiaSadar`
 
-Repositori ini berisi *pipeline* lengkap **Social Network Analysis (SNA)**, **Deteksi Komunitas (Louvain)**, **Identifikasi Key Opinion Leader (EWM-TOPSIS)**, **Analisis Temporal**, serta **Analisis Sentimen Multi-Anotator (Indo-RoBERTa + Fleiss' Kappa)** terhadap percakapan X (Twitter) bertagar `#IndonesiaSadar`, `#SadarDipalak`, `#SadarDibakar`, dan `#SadarDimiskinkan`.
+Repositori ini berisi *pipeline* lengkap **Social Network Analysis (SNA)**, **Deteksi Komunitas (Louvain)**, **Identifikasi Key Opinion Leader (EWM-TOPSIS)**, **Analisis Temporal**, serta **Analisis Sentimen Multi-LLM (3 API LLM Terpisah + Fleiss' Kappa)** terhadap percakapan X (Twitter) bertagar `#IndonesiaSadar`, `#SadarDipalak`, `#SadarDibakar`, dan `#SadarDimiskinkan`.
 
 ---
 
@@ -13,7 +13,7 @@ Repositori ini berisi *pipeline* lengkap **Social Network Analysis (SNA)**, **De
 | **Deteksi Komunitas** | Louvain Modularity | `39` komunitas terdeteksi dengan skor Modularity $Q = 0.4763$ |
 | **Identifikasi KOL** | Entropy-Weight TOPSIS (EWM-TOPSIS) | Top 1 Global: `@poconggaib` (`KOL_Score = 98.10`, `In-Degree = 7.499`) |
 | **Analisis Temporal** | Equal Time-Window ($3 \times 2$ hari) | Pergeseran aktor utama: `@bemuiofficial` (W1) $\rightarrow$ `@poconggaib` (W2) $\rightarrow$ `@yoon_nakyum` (W3); Modularity meningkat `0.5042` $\rightarrow$ `0.5598` $\rightarrow$ `0.6983` |
-| **Analisis Sentimen** | 3-Annotator Indo-RoBERTa + Majority Voting | Fleiss' Kappa $\kappa = 0.9702$ (`97.02%` — *Almost Perfect Agreement*), kesepakatan bulat 3/3 sebesar `97.82%` |
+| **Analisis Sentimen** | 3 API LLM Terpisah (Groq `qwen/qwen3.8-27b`, Google `gemini-3.5-flash-lite`, OpenRouter `nvidia/nemotron-3.5-lightning:free`) + Majority Voting | Fleiss' Kappa $\kappa = 0.7228$ (`72.28%` — *Substantial Agreement*), kesepakatan bulat 3/3 `73.47%`, mayoritas ($\ge 2/3$) `98.81%` |
 
 ---
 
@@ -39,12 +39,13 @@ Repositori ini berisi *pipeline* lengkap **Social Network Analysis (SNA)**, **De
 .
 ├── Processing/
 │   ├── config.py                       # Parameter query, rentang tanggal, & kontrol tahapan
-│   ├── .env.example                    # Template token login X (salin menjadi .env)
+│   ├── .env.example                    # Template token X & API key 3 LLM (salin menjadi .env)
 │   ├── 01_scrape_playwright.py         # Scraper GraphQL (Search, Thread, Quotes, Retweeters)
 │   ├── 02_gephi_process.py             # Pembentukan nodes, edges, edges_temporal, & Excel SNA
 │   ├── raw_tweets_v3.csv               # Data mentah hasil scraping
 │   ├── users_v3.csv                    # Profil akun (followers, following, verified)
-│   └── tweet_sentiments_3annotators.csv# Cache hasil pelabelan 3 anotator & Majority Voting
+│   ├── tweet_sentiments_3llm_unique_cache.csv # Cache label 3 LLM per teks unik
+│   └── tweet_sentiments_3llm_cache.csv        # Cache hasil sentimen & Majority Voting 7.575 tweet
 │
 ├── SNA/
 │   ├── 03_kol_detection.py             # Sub-Tahap 3A: Louvain & EWM-TOPSIS KOL Detection
@@ -74,12 +75,12 @@ Repositori ini berisi *pipeline* lengkap **Social Network Analysis (SNA)**, **De
 ### 1. Instalasi Dependensi
 ```powershell
 pip install -r requirements.txt
-pip install playwright transformers torch statsmodels openpyxl scikit-learn
+pip install playwright numpy networkx matplotlib statsmodels openpyxl scikit-learn openai
 playwright install chromium
 ```
 
-### 2. Konfigurasi Token (Hanya jika ingin melakukan scraping ulang)
-Salin `Processing/.env.example` menjadi `Processing/.env`, lalu isi `X_AUTH_TOKEN` dan `X_CT0` dari cookie browser pada `x.com`.
+### 2. Konfigurasi Token & API Key (Jika scraping ulang / anotasi LLM dari nol)
+Salin `Processing/.env.example` menjadi `Processing/.env`, lalu isi cookie `X_AUTH_TOKEN` dan `X_CT0` (untuk scraping X) serta 3 API key LLM (`GROQ_API_KEY`, `GEMINI_API_KEY`, dan salah satu penyedia ke-3 seperti `OPENROUTER_API_KEY` / `MISTRAL_API_KEY`) untuk analisis sentimen.
 
 ### 3. Eksekusi Script Secara Berurutan
 ```powershell

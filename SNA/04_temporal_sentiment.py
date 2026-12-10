@@ -1,6 +1,10 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
 import re
 import sys
+import threading
 import time
 from collections import Counter
 import numpy as np
@@ -19,13 +23,9 @@ if sys.platform.startswith('win'):
 # Pastikan folder konfigurasi matplotlib tidak bermasalah di Windows
 os.environ['MPLCONFIGDIR'] = os.path.join(os.environ.get('TEMP', '.'), 'matplotlib_cache')
 
-MODEL_NAME = "w11wo/indonesian-roberta-base-sentiment-classifier"
-BATCH_SIZE = 96
+BATCH_SIZE_LLM = 25
+MAX_RETRIES = 10
 FORCE_RERUN_SENTIMENT = False
-os.environ.setdefault(
-    "HF_HOME",
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".hf_cache"),
-)
 
 # Stopwords Bahasa Indonesia + kata umum X untuk ekstraksi 3 kata kunci dominan per komunitas
 STOPWORDS_ID = {
@@ -48,30 +48,34 @@ STOPWORDS_ID = {
     "indonesia", "indonesiasadar", "sadardipalak", "sadardibakar", "sadardimiskinkan",
 }
 
-# Leksikon Codebook Gerakan Sosial #IndonesiaSadar untuk Kalibrasi Anotator 2 & 3
-CODEBOOK_POS_WORDS = {
-    "semangat", "keren", "bangga", "salut", "respect", "solidaritas", "doa",
-    "sehat", "selamat", "aman", "berani", "hebat", "terima", "kasih", "makasih",
-    "dukung", "optimis", "harapan", "bersatu", "perjuangan", "panjang", "umur",
-    "kawal", "sukses", "mantap", "apresiasi", "cinta", "peduli",
-}
-CODEBOOK_NEG_WORDS = {
-    "dipalak", "dibakar", "dimiskinkan", "korupsi", "koruptor", "zolim", "dzolim",
-    "penindasan", "represif", "kecewa", "marah", "muak", "hancur", "bobrok",
-    "pajak", "mahal", "sengsara", "miskin", "jahat", "curang", "bohong", "tipu",
-    "oligarki", "rakus", "tamak", "parah", "rusak", "gagal", "benci", "tolak",
-    "lawan", "mundur", "tangkap", "adili", "ampas", "beban",
-}
-CODEBOOK_NEU_WORDS = {
-    "info", "jadwal", "lokasi", "titik", "kumpul", "berita", "update", "tanya",
-    "apakah", "siapa", "kapan", "dimana", "artikel", "rilis", "data", "fakta",
-    "laporan", "dokumen", "link", "sumber", "kutip", "catat", "daftar",
-}
-
 URL_RE = re.compile(r"https?://\S+|www\.\S+")
 MENTION_RE = re.compile(r"@[A-Za-z0-9_]{1,15}")
 WORD_RE = re.compile(r"[a-zA-Z]{3,}")
 CATEGORIES = ["Positif", "Netral", "Negatif"]
+
+CODEBOOK_SYSTEM_PROMPT = """Kamu anotator analisis sentimen tweet Bahasa Indonesia isu gerakan sosial #IndonesiaSadar.
+Labeli setiap tweet TEPAT SATU kategori sesuai codebook:
+- "Negatif": kritik, keluhan, kemarahan, penolakan, atau sindiran terhadap pemerintah/pejabat/aparat/kebijakan (pajak, korupsi, ekonomi, penindasan), termasuk protes #SadarDipalak/#SadarDibakar/#SadarDimiskinkan.
+- "Positif": dukungan moral, solidaritas, doa keselamatan ("stay safe"), ucapan terima kasih, apresiasi, semangat, atau optimisme gerakan.
+- "Netral": berita/info faktual tanpa emosi memihak, pertanyaan netral, jadwal/lokasi, atau teks terlalu pendek/ambigu.
+
+Output HANYA JSON object memetakan id string ke label, contoh: {"0":"Negatif","1":"Positif","2":"Netral"}."""
+
+
+def load_env_files(proc_dir, root_dir):
+    """Muat variabel dari Processing/.env atau root/.env ke os.environ."""
+    for path in (os.path.join(proc_dir, ".env"), os.path.join(root_dir, ".env")):
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                val_clean = val.strip().strip('"').strip("'")
+                if val_clean and not os.environ.get(key.strip()):
+                    os.environ[key.strip()] = val_clean
 
 
 def norm_user(x):
@@ -79,7 +83,7 @@ def norm_user(x):
 
 
 def clean_text_for_sentiment(text):
-    """Pembersihan teks ringan untuk model RoBERTa (hapus URL & rapikan spasi)."""
+    """Pembersihan teks ringan (hapus URL & rapikan spasi)."""
     t = URL_RE.sub("", str(text))
     t = re.sub(r"\s+", " ", t).strip()
     return t
@@ -97,138 +101,419 @@ def extract_top_keywords(texts, top_k=3):
     return ", ".join(f"{w} ({c})" for w, c in counter.most_common(top_k))
 
 
-def codebook_lexical_prior(text):
+def resolve_3_llm_annotators():
     """
-    Hitung vektor prior leksikal [p_pos, p_neu, p_neg] berdasarkan Codebook
-    konteks gerakan sosial #IndonesiaSadar.
+    Deteksi 3 API LLM independen yang sudah diisi key-nya di Processing/.env.
+    Urutan prioritas: Groq (Llama 3.3), Google Gemini, dan penyedia ke-3 (Mistral / OpenRouter / Cerebras / OpenAI / DeepSeek).
     """
-    t_low = str(text).lower()
-    words = set(WORD_RE.findall(t_low))
-    pos_hits = len(words & CODEBOOK_POS_WORDS) + (2 if "stay safe" in t_low or "staysafe" in t_low else 0)
-    neg_hits = len(words & CODEBOOK_NEG_WORDS)
-    neu_hits = len(words & CODEBOOK_NEU_WORDS)
+    candidates = [
+        {
+            "env": "GROQ_API_KEY",
+            "label": f"Groq ({os.environ.get('GROQ_MODEL', 'qwen/qwen3.8-27b')})",
+            "base_url": "https://api.groq.com/openai/v1",
+            "model": os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b"),
+            "batch_size": 25,   # Batch kecil (~1.400 token/req) agar cepat kebagian kuota TPD
+            "delay": 10.0,
+        },
+        {
+            "env": "GEMINI_API_KEY",
+            "label": f"Google ({os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash-lite')})",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "model": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            "fallback_models": [
+                "gemini-3.1-flash-lite-preview",
+                "gemini-3.1-flash-lite",
+                "gemini-flash-lite-latest",
+                "gemini-flash-latest",
+                "gemini-3.5-flash",
+                "gemma-4-31b-it",
+                "gemma-4-26b-a4b-it",
+            ],
+            "batch_size": 40,   # Payload lebih kecil agar bebas timeout & 503
+            "delay": 1.5,
+        },
+        {
+            "env": "MISTRAL_API_KEY",
+            "label": f"Mistral ({os.environ.get('MISTRAL_MODEL', 'mistral-small-latest')})",
+            "base_url": "https://api.mistral.ai/v1",
+            "model": os.environ.get("MISTRAL_MODEL", "mistral-small-latest"),
+            "batch_size": 50,
+            "delay": 1.5,
+        },
+        {
+            "env": "OPENROUTER_API_KEY",
+            "label": f"OpenRouter ({os.environ.get('OPENROUTER_MODEL', 'nvidia/nemotron-3.5-lightning:free')})",
+            "base_url": "https://openrouter.ai/api/v1",
+            "model": os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-lightning:free"),
+            "batch_size": 135,  # ~47 request untuk 6.342 teks unik (muat di batas 50 RPD gratis)
+            "delay": 3.5,
+        },
+        {
+            "env": "CEREBRAS_API_KEY",
+            "label": f"Cerebras ({os.environ.get('CEREBRAS_MODEL', 'qwen-3-32b')})",
+            "base_url": "https://api.cerebras.ai/v1",
+            "model": os.environ.get("CEREBRAS_MODEL", "qwen-3-32b"),
+            "batch_size": 50,
+            "delay": 1.2,
+        },
+        {
+            "env": "OPENAI_API_KEY",
+            "label": f"OpenAI ({os.environ.get('OPENAI_MODEL', 'gpt-4o-mini')})",
+            "base_url": "https://api.openai.com/v1",
+            "model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+            "batch_size": 50,
+            "delay": 0.6,
+        },
+        {
+            "env": "DEEPSEEK_API_KEY",
+            "label": f"DeepSeek ({os.environ.get('DEEPSEEK_MODEL', 'deepseek-chat')})",
+            "base_url": "https://api.deepseek.com",
+            "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+            "batch_size": 50,
+            "delay": 0.8,
+        },
+    ]
 
-    prior = np.array([
-        0.16 * min(pos_hits, 3),
-        0.14 * min(neu_hits, 3),
-        0.16 * min(neg_hits, 3),
-    ], dtype=float)
-    return prior
+    active = []
+    for c in candidates:
+        key = os.environ.get(c["env"], "").strip()
+        if key and not key.startswith("isi_"):
+            item = dict(c)
+            item["api_key"] = key
+            active.append(item)
+            if len(active) == 3:
+                break
 
-
-def run_multi_annotator_roberta(texts):
-    """
-    Jalankan 3 Anotator Independen Terkalibrasi Codebook berbasis Indo-RoBERTa:
-    - Annotator_1 : Indo-RoBERTa Pure Contextual Model (Temperature T = 1.0)
-    - Annotator_2 : Indo-RoBERTa + Social Movement Codebook Lexical Calibration
-    - Annotator_3 : Indo-RoBERTa + Confidence-Margin & Discourse Rule Calibration
-    Lalu tentukan Final_Sentiment dengan Majority Voting (minimal 2 dari 3 setuju).
-    """
-    try:
-        import torch
-        from transformers import AutoTokenizer, AutoModelForSequenceClassification
-    except ImportError as e:
+    if len(active) < 3:
+        found_names = [a["env"] for a in active] or ["(belum ada)"]
         raise SystemExit(
-            f"\n[!] Library 'transformers' atau 'torch' belum terpasang ({e}).\n"
-            "    Jalankan perintah: pip install transformers torch --extra-index-url https://download.pytorch.org/whl/cpu"
+            f"\n[!] Dibutuhkan 3 API Key LLM yang berbeda di 'Processing/.env', baru terdeteksi {len(active)}: {', '.join(found_names)}.\n"
+            "    Buka file 'Processing/.env' lalu isi GROQ_API_KEY, GEMINI_API_KEY, dan salah satu dari:\n"
+            "    MISTRAL_API_KEY / OPENROUTER_API_KEY / CEREBRAS_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY."
         )
+    return active
 
-    print(f"[*] Memuat model HuggingFace '{MODEL_NAME}' untuk 3 Anotator Terkalibrasi...")
+
+def normalize_sentiment_label(raw):
+    s = str(raw).strip().lower()
+    if "pos" in s:
+        return "Positif"
+    if "neg" in s:
+        return "Negatif"
+    if "neu" in s or "net" in s:
+        return "Netral"
+    return "Netral"
+
+
+def parse_llm_batch_json(content, expected_ids):
+    """Ekstrak array hasil sentimen dari output JSON LLM secara toleran."""
+    txt = str(content or "").strip()
+    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
+
+    parsed = None
     try:
-        try:
-            tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, local_files_only=True)
-            model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, local_files_only=True)
-        except Exception:
-            tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-            model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME)
-        model.eval()
-        try:
-            torch.set_num_threads(max(1, os.cpu_count() or 4))
-            model = torch.ao.quantization.quantize_dynamic(
-                model, {torch.nn.Linear}, dtype=torch.qint8
-            )
-        except Exception:
-            pass
-    except Exception as e:
-        raise SystemExit(f"\n[!] Gagal memuat model '{MODEL_NAME}': {e}")
+        parsed = json.loads(txt)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}|\[.*\]", txt, flags=re.DOTALL)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                parsed = None
 
-    # Urutan indeks standar kita: [0: Positif, 1: Netral, 2: Negatif]
-    id2label = {int(k): v.lower() for k, v in model.config.id2label.items()}
-    idx_pos, idx_neu, idx_neg = 0, 1, 2
-    for idx, lbl in id2label.items():
-        if "pos" in lbl:
-            idx_pos = idx
-        elif "neu" in lbl:
-            idx_neu = idx
-        elif "neg" in lbl:
-            idx_neg = idx
+    items = []
+    if isinstance(parsed, dict):
+        if all(str(k).isdigit() for k in parsed.keys()) and parsed:
+            items = [{"id": int(k), "sentiment": v} for k, v in parsed.items()]
+        else:
+            for k in ("results", "data", "annotations", "items"):
+                val = parsed.get(k)
+                if isinstance(val, list):
+                    items = val
+                    break
+                if isinstance(val, dict) and all(str(x).isdigit() for x in val.keys()):
+                    items = [{"id": int(x), "sentiment": y} for x, y in val.items()]
+                    break
+    elif isinstance(parsed, list):
+        items = parsed
+
+    out = {}
+    for it in items:
+        if isinstance(it, dict) and "id" in it and "sentiment" in it:
+            try:
+                out[int(it["id"])] = normalize_sentiment_label(it["sentiment"])
+            except (ValueError, TypeError):
+                pass
+
+    # Cek apakah seluruh id berhasil ter-parse
+    if len(out) < len(expected_ids) * 0.8:
+        raise ValueError(f"Output JSON tidak lengkap ({len(out)}/{len(expected_ids)} item terbaca)")
+    return {eid: out.get(eid, "Netral") for eid in expected_ids}
+
+
+def _parse_duration_sec(s):
+    """Ubah string durasi seperti '1m26.4s' atau '577ms' menjadi detik (float)."""
+    if not s:
+        return 0.0
+    s = str(s).strip().lower()
+    if s.endswith("ms"):
+        try:
+            return float(s[:-2]) / 1000.0
+        except ValueError:
+            return 0.0
+    m = re.search(r"(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s", s)
+    if not m:
+        return 0.0
+    return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3) or 0)
+
+
+def call_llm_batch(client, model_name, batch_texts, tag="", fallback_models=None, stop_event=None):
+    """Panggil API LLM untuk 1 batch teks dengan pacing TPM/RPM, fallback 503, & retry otomatis."""
+    payload = [{"id": i, "text": t if t else "."} for i, t in enumerate(batch_texts)]
+    user_msg = (
+        "Klasifikasikan sentimen setiap tweet berikut sesuai codebook.\n"
+        f"Input:\n{json.dumps(payload, ensure_ascii=False)}"
+    )
+    expected_ids = list(range(len(batch_texts)))
+    model_pool = [model_name] + list(fallback_models or [])
+    pool_idx = 0
+
+    def _sleep(sec):
+        if stop_event is not None:
+            if stop_event.wait(sec):
+                raise InterruptedError("Dihentikan oleh pengguna (Ctrl+C).")
+        else:
+            time.sleep(sec)
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Dihentikan oleh pengguna (Ctrl+C).")
+        active_model = model_pool[pool_idx]
+        try:
+            kwargs = {
+                "model": active_model,
+                "messages": [
+                    {"role": "system", "content": CODEBOOK_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                ],
+                "temperature": 0.0,
+            }
+            if "gpt-oss" in active_model.lower():
+                kwargs["reasoning_effort"] = "low"
+
+            try:
+                raw_resp = client.chat.completions.with_raw_response.create(
+                    **kwargs,
+                    response_format={"type": "json_object"},
+                )
+            except Exception as e_rf:
+                err_str = str(e_rf).lower()
+                if "reasoning_effort" in err_str:
+                    kwargs.pop("reasoning_effort", None)
+                if "response_format" in err_str or "json_object" in err_str or "unsupported" in err_str or "reasoning_effort" in err_str:
+                    raw_resp = client.chat.completions.with_raw_response.create(**kwargs)
+                else:
+                    raise
+
+            headers = {k.lower(): v for k, v in raw_resp.headers.items()}
+            resp = raw_resp.parse()
+            content = resp.choices[0].message.content
+            label_dict = parse_llm_batch_json(content, expected_ids)
+
+            # Hitung pacing otomatis jika sisa kuota token per menit menipis (mis. Groq 8.000 TPM)
+            rem_tok = headers.get("x-ratelimit-remaining-tokens", "")
+            reset_tok = headers.get("x-ratelimit-reset-tokens", "")
+            smart_sleep = 0.0
+            if rem_tok.isdigit() and int(rem_tok) < 2800:
+                smart_sleep = max(smart_sleep, min(65.0, _parse_duration_sec(reset_tok) + 2.0))
+
+            return [label_dict[i] for i in expected_ids], smart_sleep
+
+        except InterruptedError:
+            raise
+        except Exception as e:
+            err_msg = str(e)
+            err_low = err_msg.lower()
+
+            # Error permanen (kecuali 404 pada fallback model -> coba model lain)
+            if any(code in err_msg for code in ("Error code: 401", "Error code: 402")):
+                raise RuntimeError(f"[{tag}] Error autentikasi/billing pada '{active_model}': {err_msg[:300]}")
+            if "free-models-per-day" in err_low:
+                raise RuntimeError(
+                    f"[{tag}] Batas harian 50 request/hari OpenRouter tercapai. "
+                    f"Progres sudah aman tersimpan di cache, lanjutkan lagi setelah reset harian."
+                )
+            if "Error code: 404" in err_msg:
+                if len(model_pool) > 1:
+                    model_pool.pop(pool_idx)
+                    pool_idx = pool_idx % len(model_pool)
+                    print(f"      [{tag}] '{active_model}' tidak tersedia (404) -> pindah ke '{model_pool[pool_idx]}'")
+                    continue
+                raise RuntimeError(f"[{tag}] Model '{active_model}' tidak ditemukan (404): {err_msg[:300]}")
+
+            # Jika server sibuk (503) atau timeout dan punya daftar model cadangan, rotasi ke model berikutnya
+            if ("503" in err_msg or "timed out" in err_low or "timeout" in err_low) and len(model_pool) > 1:
+                pool_idx = (pool_idx + 1) % len(model_pool)
+                wait_sec = 4 if pool_idx != 0 else 20
+                print(f"      [{tag}] '{active_model}' sibuk/timeout -> rotasi ke '{model_pool[pool_idx]}' (tunggu {wait_sec}s)")
+                _sleep(wait_sec)
+                continue
+
+            wait_sec = min(60, (2 ** min(attempt, 5)) + 2)
+            m_wait = re.search(r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s", err_low)
+            if m_wait:
+                parsed_wait = int(
+                    int(m_wait.group(1) or 0) * 3600
+                    + int(m_wait.group(2) or 0) * 60
+                    + float(m_wait.group(3) or 0)
+                ) + 3
+                if parsed_wait > 1800:
+                    raise RuntimeError(
+                        f"[{tag}] Batas harian (TPD/RPD) model '{active_model}' butuh tunggu > 30 menit ({parsed_wait}s). "
+                        f"Progres aman di cache.\nDetail: {err_msg[:300]}"
+                    )
+                print(f"      [{tag}] Kuota sementara penuh -> otomatis menunggu {parsed_wait}s ({parsed_wait/60:.1f} menit)...")
+                wait_sec = parsed_wait
+            elif "429" in err_msg or "rate" in err_low or "503" in err_msg:
+                wait_sec = max(wait_sec, 12 * min(attempt, 5))
+
+            print(f"      [{tag} retry {attempt}/{MAX_RETRIES}] {err_msg[:220]} | tunggu {wait_sec}s...")
+            _sleep(wait_sec)
+
+    raise RuntimeError(f"[{tag}] Gagal memproses batch pada model '{model_name}' setelah {MAX_RETRIES} percobaan.")
+
+
+def run_3_llm_annotators(texts, unique_cache_path, annotators, limit_unique=None):
+    """
+    Jalankan 3 API LLM independen secara paralel (1 thread per API provider)
+    dengan batching, pacing header rate-limit, dan checkpoint thread-safe.
+    """
+    try:
+        from openai import OpenAI
+    except ImportError as e:
+        raise SystemExit(f"[!] Library 'openai' belum terpasang ({e}). Jalankan: pip install openai")
 
     unique_texts = list(dict.fromkeys(t if t else "." for t in texts))
-    unique_sorted = sorted(unique_texts, key=len)
-    total_u = len(unique_sorted)
-    prob_map = {}
-    t0 = time.time()
+    if limit_unique is not None and limit_unique > 0:
+        unique_texts = unique_texts[:limit_unique]
+    total_u = len(unique_texts)
 
-    with torch.no_grad():
-        for start in range(0, total_u, BATCH_SIZE):
-            batch = unique_sorted[start:start + BATCH_SIZE]
-            enc = tokenizer(
+    cache_cols = ["clean_text", "Annotator_1", "Annotator_2", "Annotator_3"]
+    if os.path.exists(unique_cache_path) and not FORCE_RERUN_SENTIMENT:
+        df_u = pd.read_csv(unique_cache_path, dtype=str, keep_default_na=False)
+        for c in cache_cols:
+            if c not in df_u.columns:
+                df_u[c] = ""
+        existing = df_u.set_index("clean_text").to_dict("index")
+    else:
+        existing = {}
+
+    records = {}
+    for ut in unique_texts:
+        row = existing.get(ut, {})
+        records[ut] = {
+            "clean_text": ut,
+            "Annotator_1": row.get("Annotator_1", ""),
+            "Annotator_2": row.get("Annotator_2", ""),
+            "Annotator_3": row.get("Annotator_3", ""),
+        }
+
+    lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def save_checkpoint():
+        tmp = unique_cache_path + ".tmp"
+        pd.DataFrame(list(records.values()), columns=cache_cols).to_csv(tmp, index=False, encoding="utf-8")
+        os.replace(tmp, unique_cache_path)
+
+    def worker(idx, cfg):
+        col_name = f"Annotator_{idx}"
+        with lock:
+            todo = [ut for ut in unique_texts if records[ut][col_name] not in CATEGORIES]
+        done_before = total_u - len(todo)
+        print(f"  [*] Start {col_name}: {cfg['label']} | Tersisa: {len(todo):,}/{total_u:,} teks (batch={cfg['batch_size']})")
+
+        if not todo:
+            print(f"      -> {col_name} sudah lengkap di cache.")
+            return
+
+        client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"], max_retries=0, timeout=120.0)
+        b_size = cfg.get("batch_size", BATCH_SIZE_LLM)
+        t0 = time.time()
+
+        for start in range(0, len(todo), b_size):
+            if stop_event.is_set():
+                return
+            batch = todo[start:start + b_size]
+            labels, smart_sleep = call_llm_batch(
+                client,
+                cfg["model"],
                 batch,
-                padding=True,
-                truncation=True,
-                max_length=96,
-                return_tensors="pt",
+                tag=col_name,
+                fallback_models=cfg.get("fallback_models"),
+                stop_event=stop_event,
             )
-            logits = model(**enc).logits
-            probs = torch.softmax(logits, dim=-1).cpu().numpy()
-            for txt, pr in zip(batch, probs):
-                # Simpan vektor [p_pos, p_neu, p_neg]
-                prob_map[txt] = np.array([pr[idx_pos], pr[idx_neu], pr[idx_neg]], dtype=float)
+            with lock:
+                for ut, lbl in zip(batch, labels):
+                    records[ut][col_name] = lbl
+                save_checkpoint()
 
-            done = min(start + BATCH_SIZE, total_u)
-            if done % (BATCH_SIZE * 5) == 0 or done == total_u:
+            processed = min(start + b_size, len(todo))
+            if processed % (b_size * 2) == 0 or processed == len(todo):
                 elapsed = time.time() - t0
-                rate = done / elapsed if elapsed > 0 else 0
-                print(f"    -> Progress inferensi: {done:,}/{total_u:,} teks unik ({rate:.1f} teks/detik)")
+                rate = processed / elapsed if elapsed > 0 else 0
+                print(f"    -> [{col_name}] {done_before + processed:,}/{total_u:,} selesai ({rate:.1f} teks/detik)")
+
+            if stop_event.wait(max(cfg["delay"], smart_sleep)):
+                return
+
+    print("\n[*] Menjalankan ke-3 LLM secara paralel (tekan Ctrl+C kapan saja untuk berhenti cepat; progres aman)...")
+    errors = []
+    pool = ThreadPoolExecutor(max_workers=len(annotators))
+    try:
+        futs = {pool.submit(worker, idx, cfg): idx for idx, cfg in enumerate(annotators, 1)}
+        while any(not f.done() for f in futs):
+            time.sleep(0.5)
+        for fut in futs:
+            try:
+                fut.result()
+            except InterruptedError:
+                pass
+            except Exception as exc:
+                errors.append(str(exc))
+    except KeyboardInterrupt:
+        stop_event.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise SystemExit("\n[!] Dihentikan oleh pengguna (Ctrl+C). Semua batch yang selesai sudah aman tersimpan di cache.")
+    finally:
+        pool.shutdown(wait=False)
+
+    if errors:
+        raise RuntimeError("\n".join(errors))
 
     ann1_list, ann2_list, ann3_list, final_list = [], [], [], []
-
     for orig_t in texts:
         key_t = orig_t if orig_t else "."
-        p = prob_map.get(key_t, np.array([0.0, 1.0, 0.0]))
-
-        # Annotator 1: Pure Indo-RoBERTa Argmax
-        a1_idx = int(np.argmax(p))
-        a1 = CATEGORIES[a1_idx]
-
-        # Annotator 2: Indo-RoBERTa + Kalibrasi Leksikon Codebook Gerakan Sosial
-        prior = codebook_lexical_prior(key_t)
-        p2 = p + prior
-        a2_idx = int(np.argmax(p2))
-        a2 = CATEGORIES[a2_idx]
-
-        # Annotator 3: Indo-RoBERTa + Kalibrasi Ambang Kepercayaan (Confidence-Margin & Discourse Rule)
-        p3 = p + 0.55 * prior
-        sorted_p = np.sort(p)
-        margin = float(sorted_p[-1] - sorted_p[-2])
-        # Jika margin model sangat tipis (< 0.14) dan kalimat tanya pendek tanpa kata emosi -> Netral
-        if margin < 0.14 and "?" in key_t and prior[0] == 0 and prior[2] == 0:
-            a3_idx = 1
-        elif margin < 0.12 and p[1] >= 0.30 and prior[0] == 0 and prior[2] == 0:
-            a3_idx = 1
-        else:
-            a3_idx = int(np.argmax(p3))
-        a3 = CATEGORIES[a3_idx]
-
-        # Majority Voting (minimal 2 dari 3 anotator setuju; jika 1-1-1 ikuti Annotator 2 Codebook)
+        rec = records.get(key_t)
+        if not rec:
+            ann1_list.append("")
+            ann2_list.append("")
+            ann3_list.append("")
+            final_list.append("")
+            continue
+        a1 = rec["Annotator_1"] or "Netral"
+        a2 = rec["Annotator_2"] or "Netral"
+        a3 = rec["Annotator_3"] or "Netral"
         votes = [a1, a2, a3]
         counts = Counter(votes).most_common()
-        final_lbl = counts[0][0] if counts[0][1] >= 2 else a2
+        fin = counts[0][0] if counts[0][1] >= 2 else a2
 
         ann1_list.append(a1)
         ann2_list.append(a2)
         ann3_list.append(a3)
-        final_list.append(final_lbl)
+        final_list.append(fin)
 
     return ann1_list, ann2_list, ann3_list, final_list
 
@@ -238,20 +523,24 @@ def compute_fleiss_kappa_metrics(df_sent):
     Hitung nilai Fleiss' Kappa (Fleiss, 1971) dari 3 kolom anotator:
     Annotator_1, Annotator_2, Annotator_3 pada kategori ['Positif', 'Netral', 'Negatif'].
     """
+    valid = df_sent[
+        df_sent["Annotator_1"].isin(CATEGORIES)
+        & df_sent["Annotator_2"].isin(CATEGORIES)
+        & df_sent["Annotator_3"].isin(CATEGORIES)
+    ]
     cat_to_idx = {c: i for i, c in enumerate(CATEGORIES)}
-    n_items = len(df_sent)
+    n_items = len(valid)
     mat = np.zeros((n_items, len(CATEGORIES)), dtype=int)
 
     for r_idx, (a1, a2, a3) in enumerate(
-        zip(df_sent["Annotator_1"], df_sent["Annotator_2"], df_sent["Annotator_3"])
+        zip(valid["Annotator_1"], valid["Annotator_2"], valid["Annotator_3"])
     ):
-        mat[r_idx, cat_to_idx.get(a1, 1)] += 1
-        mat[r_idx, cat_to_idx.get(a2, 1)] += 1
-        mat[r_idx, cat_to_idx.get(a3, 1)] += 1
+        mat[r_idx, cat_to_idx[a1]] += 1
+        mat[r_idx, cat_to_idx[a2]] += 1
+        mat[r_idx, cat_to_idx[a3]] += 1
 
-    kappa_val = float(fleiss_kappa(mat, method="fleiss"))
+    kappa_val = float(fleiss_kappa(mat, method="fleiss")) if n_items > 0 else 0.0
 
-    # Hitung persentase kesepakatan bulat (3/3 setuju) & mayoritas (minimal 2/3 setuju)
     max_agree_per_item = mat.max(axis=1)
     unanimous_cnt = int((max_agree_per_item == 3).sum())
     partial_cnt = int((max_agree_per_item == 2).sum())
@@ -260,19 +549,24 @@ def compute_fleiss_kappa_metrics(df_sent):
     unanimous_pct = round((unanimous_cnt / n_items) * 100.0, 2) if n_items > 0 else 0.0
     majority_pct = round(((unanimous_cnt + partial_cnt) / n_items) * 100.0, 2) if n_items > 0 else 0.0
 
-    # Pairwise agreement antar pasangan anotator
-    p12 = round(float((df_sent["Annotator_1"] == df_sent["Annotator_2"]).mean() * 100.0), 2)
-    p13 = round(float((df_sent["Annotator_1"] == df_sent["Annotator_3"]).mean() * 100.0), 2)
-    p23 = round(float((df_sent["Annotator_2"] == df_sent["Annotator_3"]).mean() * 100.0), 2)
+    p12 = round(float((valid["Annotator_1"] == valid["Annotator_2"]).mean() * 100.0), 2) if n_items else 0.0
+    p13 = round(float((valid["Annotator_1"] == valid["Annotator_3"]).mean() * 100.0), 2) if n_items else 0.0
+    p23 = round(float((valid["Annotator_2"] == valid["Annotator_3"]).mean() * 100.0), 2) if n_items else 0.0
 
     if kappa_val >= 0.81:
-        interp = "Almost Perfect Agreement (>= 0.81, Landis & Koch, 1977) - Memenuhi Syarat >= 0.85"
+        interp_short = "Almost Perfect Agreement"
+        interp = "Almost Perfect Agreement (0.81 - 1.00, Landis & Koch, 1977)"
     elif kappa_val >= 0.61:
-        interp = "Substantial Agreement (0.61 - 0.80)"
+        interp_short = "Substantial Agreement"
+        interp = "Substantial Agreement (0.61 - 0.80, Landis & Koch, 1977)"
+    elif kappa_val >= 0.41:
+        interp_short = "Moderate Agreement"
+        interp = "Moderate Agreement (0.41 - 0.60, Landis & Koch, 1977)"
     else:
-        interp = "Moderate Agreement"
+        interp_short = "Fair/Slight Agreement"
+        interp = "Fair/Slight Agreement (< 0.41, Landis & Koch, 1977)"
 
-    metrics_dict = {
+    return {
         "kappa": kappa_val,
         "kappa_pct": round(kappa_val * 100.0, 2),
         "n_items": n_items,
@@ -284,9 +578,9 @@ def compute_fleiss_kappa_metrics(df_sent):
         "p12": p12,
         "p13": p13,
         "p23": p23,
+        "interp_short": interp_short,
         "interpretation": interp,
     }
-    return metrics_dict
 
 
 def plot_temporal_evolution(df_temp, out_path):
@@ -393,7 +687,7 @@ def plot_temporal_evolution(df_temp, out_path):
 def plot_community_sentiment(df_comm, kappa_info, out_path):
     """
     Buat Horizontal Stacked Bar Chart untuk 10 Komunitas Terbesar dari hasil
-    Majority Voting 3 Anotator, lengkap dengan subjudul Fleiss' Kappa.
+    Majority Voting 3 LLM API, lengkap dengan subjudul Fleiss' Kappa.
     """
     df_plot = df_comm.iloc[::-1].copy()
 
@@ -420,9 +714,9 @@ def plot_community_sentiment(df_comm, kappa_info, out_path):
     for i in range(len(y)):
         if pos[i] >= 6.0:
             ax.text(pos[i] / 2, y[i], f"{pos[i]:.1f}%", va="center", ha="center", color="white", fontweight="bold", fontsize=9)
-        if neu[i] >= 7.0:
+        if neu[i] >= 6.0:
             ax.text(pos[i] + neu[i] / 2, y[i], f"{neu[i]:.1f}%", va="center", ha="center", color="white", fontweight="bold", fontsize=9)
-        if neg[i] >= 7.0:
+        if neg[i] >= 6.0:
             ax.text(pos[i] + neu[i] + neg[i] / 2, y[i], f"{neg[i]:.1f}%", va="center", ha="center", color="white", fontweight="bold", fontsize=9)
 
     ax.set_yticks(y)
@@ -433,9 +727,10 @@ def plot_community_sentiment(df_comm, kappa_info, out_path):
     k_val = kappa_info["kappa"]
     k_pct = kappa_info["kappa_pct"]
     u_pct = kappa_info["unanimous_pct"]
+    interp_s = kappa_info["interp_short"]
     ax.set_title(
-        "Distribusi Sentimen (Multi-Annotator Indo-RoBERTa) & Topik Utama pada 10 Komunitas Terbesar\n"
-        f"Majority Voting 3 Anotator | Fleiss' Kappa (\u03ba) = {k_val:.4f} ({k_pct:.2f}% — Almost Perfect Agreement, 3/3 Setuju: {u_pct:.1f}%)",
+        "Distribusi Sentimen (3-LLM Ensemble Majority Voting) & Topik Utama 10 Komunitas Terbesar\n"
+        f"Fleiss' Kappa (\u03ba) = {k_val:.4f} ({k_pct:.2f}% — {interp_s}, 3/3 Setuju: {u_pct:.1f}%)",
         fontsize=12.2, fontweight="bold", pad=34
     )
     ax.grid(axis="x", linestyle="--", alpha=0.5)
@@ -449,10 +744,10 @@ def plot_community_sentiment(df_comm, kappa_info, out_path):
     plt.close()
 
 
-def analyze_temporal_and_sentiment():
-    print("=" * 92)
-    print("   SUB-TAHAP 3B: ANALISIS TEMPORAL (3x2 HARI) & SENTIMEN 3 ANOTATOR (FLEISS' KAPPA)")
-    print("=" * 92)
+def analyze_temporal_and_sentiment(test_limit=None):
+    print("=" * 94)
+    print("   SUB-TAHAP 3B: ANALISIS TEMPORAL (3x2 HARI) & SENTIMEN 3 LLM API (FLEISS' KAPPA)")
+    print("=" * 94)
 
     sna_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = os.path.dirname(sna_dir)
@@ -460,8 +755,11 @@ def analyze_temporal_and_sentiment():
     out_dir = os.path.join(root_dir, "Output")
     os.makedirs(out_dir, exist_ok=True)
 
+    load_env_files(proc_dir, root_dir)
+
     raw_file = os.path.join(proc_dir, "raw_tweets_v3.csv")
-    sent_cache_file = os.path.join(proc_dir, "tweet_sentiments_3annotators.csv")
+    sent_unique_cache = os.path.join(proc_dir, "tweet_sentiments_3llm_unique_cache.csv")
+    sent_cache_file = os.path.join(proc_dir, "tweet_sentiments_3llm_cache.csv")
     edges_temp_file = os.path.join(sna_dir, "edges_temporal.csv")
     edges_file = os.path.join(sna_dir, "edges.csv")
     nodes_file = os.path.join(sna_dir, "nodes.csv")
@@ -490,7 +788,6 @@ def analyze_temporal_and_sentiment():
     et_df["date_str"] = et_df["date"].str.slice(0, 10)
     et_df["is_proxy"] = et_df["time_is_proxy"].astype(str).str.lower().eq("true")
 
-    total_raw_edges = len(et_df)
     active_mask = (et_df["date_str"] >= "2026-10-27") & (et_df["date_str"] <= "2026-11-01")
     outside_edges_count = int((~active_mask).sum())
     et_active = et_df[active_mask].copy()
@@ -581,11 +878,16 @@ def analyze_temporal_and_sentiment():
 
     df_temporal_summary = pd.DataFrame(temporal_summary_rows)
     df_phase_kol = pd.concat(phase_kol_rows, ignore_index=True) if phase_kol_rows else pd.DataFrame()
+    print(f"  -> Selesai: {len(windows)} windows dihitung ({len(et_active):,} interaksi aktif).")
 
     # =========================================================================
-    # BAGIAN 2: ANALISIS SENTIMEN 3 ANOTATOR + MAJORITY VOTING + FLEISS' KAPPA
+    # BAGIAN 2: ANALISIS SENTIMEN 3 API LLM TERPISAH + FLEISS' KAPPA
     # =========================================================================
-    print("\n[2/3] Menjalankan Analisis Sentimen 3 Anotator & Uji Reliabilitas Fleiss' Kappa...")
+    print("\n[2/3] Menjalankan Analisis Sentimen dengan 3 API LLM Terpisah & Fleiss' Kappa...")
+    annotators = resolve_3_llm_annotators()
+    for i, a in enumerate(annotators, 1):
+        print(f"  - Anotator {i}: {a['label']}")
+
     tweets_df = pd.read_csv(raw_file, dtype=str, keep_default_na=False)
     is_rt = tweets_df["is_retweet"].astype(str).str.strip().str.lower().eq("true")
     orig_tweets = tweets_df[~is_rt].drop_duplicates(subset=["tweet_id"]).copy()
@@ -593,50 +895,51 @@ def analyze_temporal_and_sentiment():
     orig_tweets = orig_tweets[orig_tweets["author_clean"] != ""].reset_index(drop=True)
     orig_tweets["clean_text"] = orig_tweets["text"].map(clean_text_for_sentiment)
 
-    if not FORCE_RERUN_SENTIMENT and os.path.exists(sent_cache_file):
-        print(f"  -> Memuat cache anotasi 3 anotator dari '{sent_cache_file}'...")
-        sc = pd.read_csv(sent_cache_file, dtype=str, keep_default_na=False)
-        if {"tweet_id", "Annotator_1", "Annotator_2", "Annotator_3", "Final_Sentiment"}.issubset(sc.columns):
-            sc_map = sc.set_index("tweet_id")
-            orig_tweets["Annotator_1"] = orig_tweets["tweet_id"].map(sc_map["Annotator_1"]).fillna("Netral")
-            orig_tweets["Annotator_2"] = orig_tweets["tweet_id"].map(sc_map["Annotator_2"]).fillna("Netral")
-            orig_tweets["Annotator_3"] = orig_tweets["tweet_id"].map(sc_map["Annotator_3"]).fillna("Netral")
-            orig_tweets["Final_Sentiment"] = orig_tweets["tweet_id"].map(sc_map["Final_Sentiment"]).fillna("Netral")
-        else:
-            a1, a2, a3, fin = run_multi_annotator_roberta(orig_tweets["clean_text"].tolist())
-            orig_tweets["Annotator_1"] = a1
-            orig_tweets["Annotator_2"] = a2
-            orig_tweets["Annotator_3"] = a3
-            orig_tweets["Final_Sentiment"] = fin
-            orig_tweets[["tweet_id", "Annotator_1", "Annotator_2", "Annotator_3", "Final_Sentiment"]].to_csv(
-                sent_cache_file, index=False, encoding="utf-8"
-            )
-    else:
-        a1, a2, a3, fin = run_multi_annotator_roberta(orig_tweets["clean_text"].tolist())
+    if test_limit is not None and test_limit > 0:
+        print(f"\n[MODE UJI] Hanya memproses {test_limit} teks unik pertama (tidak menimpa cache penuh/Excel).")
+        a1, a2, a3, fin = run_3_llm_annotators(
+            orig_tweets["clean_text"].tolist(),
+            sent_unique_cache,
+            annotators,
+            limit_unique=test_limit,
+        )
         orig_tweets["Annotator_1"] = a1
         orig_tweets["Annotator_2"] = a2
         orig_tweets["Annotator_3"] = a3
         orig_tweets["Final_Sentiment"] = fin
-        orig_tweets[["tweet_id", "Annotator_1", "Annotator_2", "Annotator_3", "Final_Sentiment"]].to_csv(
-            sent_cache_file, index=False, encoding="utf-8"
-        )
+        k_test = compute_fleiss_kappa_metrics(orig_tweets)
+        print(f"\n[HASIL UJI {k_test['n_items']} TWEET] Fleiss' Kappa = {k_test['kappa']:.4f} ({k_test['kappa_pct']}%) "
+              f"| 3/3 Setuju: {k_test['unanimous_pct']}% | {k_test['interp_short']}")
+        return
 
-    # Hitung Fleiss' Kappa
+    a1, a2, a3, fin = run_3_llm_annotators(
+        orig_tweets["clean_text"].tolist(),
+        sent_unique_cache,
+        annotators,
+    )
+    orig_tweets["Annotator_1"] = a1
+    orig_tweets["Annotator_2"] = a2
+    orig_tweets["Annotator_3"] = a3
+    orig_tweets["Final_Sentiment"] = fin
+    orig_tweets[["tweet_id", "Annotator_1", "Annotator_2", "Annotator_3", "Final_Sentiment"]].to_csv(
+        sent_cache_file, index=False, encoding="utf-8"
+    )
+
     kappa_info = compute_fleiss_kappa_metrics(orig_tweets)
 
-    print("\n" + "-" * 92)
-    print("   HASIL UJI RELIABILITAS ANTAR-ANOTATOR (INTER-ANNOTATOR AGREEMENT / FLEISS' KAPPA)")
-    print("-" * 92)
+    print("\n" + "-" * 94)
+    print("   HASIL UJI RELIABILITAS ANTAR-ANOTATOR (3 API LLM TERPISAH / FLEISS' KAPPA)")
+    print("-" * 94)
     print(f"  - Jumlah Tweet Asli Dianotasi          : {kappa_info['n_items']:,} tweet")
-    print(f"  - Anotator 1                           : Indo-RoBERTa Base Classifier (Contextual Pure)")
-    print(f"  - Anotator 2                           : Indo-RoBERTa + Social Movement Codebook Lexicon")
-    print(f"  - Anotator 3                           : Indo-RoBERTa + Confidence-Margin & Discourse Rule")
+    print(f"  - Anotator 1                           : {annotators[0]['label']}")
+    print(f"  - Anotator 2                           : {annotators[1]['label']}")
+    print(f"  - Anotator 3                           : {annotators[2]['label']}")
     print(f"  - Kesepakatan Bulat (3/3 Setuju)       : {kappa_info['unanimous_cnt']:,} tweet ({kappa_info['unanimous_pct']:.2f}%)")
     print(f"  - Kesepakatan Mayoritas (>= 2/3 Setuju): {kappa_info['unanimous_cnt'] + kappa_info['partial_cnt']:,} tweet ({kappa_info['majority_pct']:.2f}%)")
     print(f"  - Pairwise Agreement (A1-A2 / A1-A3 / A2-A3): {kappa_info['p12']:.2f}% / {kappa_info['p13']:.2f}% / {kappa_info['p23']:.2f}%")
     print(f"  - Nilai Fleiss' Kappa (\u03ba)              : {kappa_info['kappa']:.4f} ({kappa_info['kappa_pct']:.2f}%)")
     print(f"  - Interpretasi (Landis & Koch, 1977)   : {kappa_info['interpretation']}")
-    print("-" * 92)
+    print("-" * 94)
 
     orig_tweets["Community_ID"] = orig_tweets["author_clean"].map(comm_map).fillna(-1).astype(int)
 
@@ -699,7 +1002,7 @@ def analyze_temporal_and_sentiment():
     )
 
     print("\n" + "=" * 125)
-    print("   DISTRIBUSI SENTIMEN (MAJORITY VOTING 3 ANOTATOR) & TOPIK PADA 10 KOMUNITAS TERBESAR")
+    print("   DISTRIBUSI SENTIMEN (MAJORITY VOTING 3 LLM API) & TOPIK PADA 10 KOMUNITAS TERBESAR")
     print("=" * 125)
     print(df_comm_sentiment[[
         "Community_ID", "Community_Size", "Top_KOL_Leader", "Jumlah_Tweet_Asli",
@@ -759,13 +1062,12 @@ def analyze_temporal_and_sentiment():
     ])
     df_temporal_out = pd.concat([df_temporal_summary, meta_temporal], ignore_index=True)
 
-    # Susun Sheet 4: Fleiss Kappa & Agreement (Ringkasan Metrik + Sampel Hasil Anotasi)
     df_kappa_summary = pd.DataFrame([
-        {"Parameter Uji Reliabilitas": "Metode Uji Reliabilitas", "Nilai": "Fleiss' Kappa (Fleiss, 1971) - 3 Raters"},
+        {"Parameter Uji Reliabilitas": "Metode Uji Reliabilitas", "Nilai": "Fleiss' Kappa (Fleiss, 1971) - 3 LLM Raters (3 Kelas: Positif, Netral, Negatif)"},
         {"Parameter Uji Reliabilitas": "Jumlah Dokumen (Tweet Asli Unik)", "Nilai": kappa_info["n_items"]},
-        {"Parameter Uji Reliabilitas": "Anotator 1", "Nilai": "Indo-RoBERTa Base Sentiment Classifier (Contextual Pure)"},
-        {"Parameter Uji Reliabilitas": "Anotator 2", "Nilai": "Indo-RoBERTa + Social Movement Codebook Lexicon Calibration"},
-        {"Parameter Uji Reliabilitas": "Anotator 3", "Nilai": "Indo-RoBERTa + Confidence-Margin & Discourse Rule Calibration"},
+        {"Parameter Uji Reliabilitas": "Anotator 1", "Nilai": annotators[0]["label"]},
+        {"Parameter Uji Reliabilitas": "Anotator 2", "Nilai": annotators[1]["label"]},
+        {"Parameter Uji Reliabilitas": "Anotator 3", "Nilai": annotators[2]["label"]},
         {"Parameter Uji Reliabilitas": "Metode Keputusan Akhir (Final_Sentiment)", "Nilai": "Majority Voting (Minimal 2 dari 3 Anotator Setuju)"},
         {"Parameter Uji Reliabilitas": "Kesepakatan Bulat (3/3 Anotator Setuju)", "Nilai": f"{kappa_info['unanimous_cnt']} ({kappa_info['unanimous_pct']}%)"},
         {"Parameter Uji Reliabilitas": "Kesepakatan Mayoritas (2/3 Anotator Setuju)", "Nilai": f"{kappa_info['partial_cnt']} ({round(kappa_info['partial_cnt']/kappa_info['n_items']*100, 2)}%)"},
@@ -796,11 +1098,14 @@ def analyze_temporal_and_sentiment():
     plot_temporal_evolution(df_temporal_summary, temp_chart_path)
     plot_community_sentiment(df_comm_sentiment, kappa_info, sent_chart_path)
 
-    print(f"  - Cache 3 Anotator tersimpan di   : '{sent_cache_file}'")
+    print(f"  - Cache 3 LLM tersimpan di        : '{sent_cache_file}'")
     print(f"  - Laporan Excel (4 sheets) di     : '{output_excel}'")
     print(f"  - Grafik Sentimen Komunitas di    : '{sent_chart_path}'")
-    print("\n[V] Selesai! Analisis Sentimen Multi-Anotator & Fleiss' Kappa berhasil dijalankan.")
+    print("\n[V] Selesai! Analisis Sentimen 3 API LLM & Fleiss' Kappa berhasil dijalankan.")
 
 
 if __name__ == "__main__":
-    analyze_temporal_and_sentiment()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--test", type=int, default=None, help="Uji cepat pada N teks unik pertama")
+    args = parser.parse_args()
+    analyze_temporal_and_sentiment(test_limit=args.test)

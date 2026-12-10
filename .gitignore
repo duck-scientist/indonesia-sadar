@@ -17,3 +17,9 @@ debug_*.png
 # Diagnostik
 _diag_*.json
 Processing/diag_retweeters.py
+
+# Backup & eksperimen lokal
+Output/backup_3kelas/
+Output/backup_2kelas/
+Processing/tweet_sentiments_3llm_2class_cache.csv
+Processing/tweet_sentiments_3llm_2class_unique_cache.csv
