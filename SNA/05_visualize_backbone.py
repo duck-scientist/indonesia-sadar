@@ -295,7 +295,7 @@ def build_galaxy_and_backbone():
         G_gal.nodes[u]["Out_Degree"] = float(info.get("Out_Degree", 0.0))
         G_gal.nodes[u]["PageRank"] = float(info.get("PageRank", 0.0))
         G_gal.nodes[u]["Betweenness"] = float(info.get("Betweenness", 0.0))
-        G_gal.nodes[u]["Peran_KOL"] = str(info.get("Peran_KOL", "Community Participant"))
+        G_gal.nodes[u]["Peran_KOL"] = str(info.get("Peran_KOL", "Regular Node / Participant"))
         G_gal.nodes[u]["Dominant_Sentiment"] = str(
             sent_user_map.get(u, comm_dom_sent.get(cid, "Negatif"))
         )

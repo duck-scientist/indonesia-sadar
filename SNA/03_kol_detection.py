@@ -248,61 +248,45 @@ def calculate_kol_metrics():
     print(weights_df.to_string(index=False))
     print("-" * 75)
 
-    # 7. KLASIFIKASI PERAN BERBASIS PERSENTIL DISTRIBUSI DATA
-    # Benchmark dihitung pada akun yang memiliki minimal 1 interaksi masuk (In_Degree >= 1)
-    active_in = df_metrics[df_metrics['In_Degree'] >= 1]
-    if active_in.empty:
-        active_in = df_metrics
-
-    p99_kol = float(active_in['KOL_Score'].quantile(0.99))
-    p99_bet = float(active_in['Betweenness'].quantile(0.99))
-    p98_pr = float(active_in['PageRank'].quantile(0.98))
-    p98_eig = float(active_in['Eigenvector'].quantile(0.98))
-    p95_out = max(1.0, float(active_in['Out_Degree'].quantile(0.95)))
-    p95_post = max(1.0, float(active_in['Post_Count'].quantile(0.95)))
-
-    print("\n[*] Benchmark Persentil (pada akun dengan In_Degree >= 1, n = "
-          f"{len(active_in):,}):")
-    print(f"    - P99 KOL_Score   (Core KOL)         : >= {p99_kol:.2f}")
-    print(f"    - P99 Betweenness (Info Broker)      : >= {p99_bet:.6f}")
-    print(f"    - P98 PageRank    (Authority)        : >= {p98_pr:.6f}")
-    print(f"    - P98 Eigenvector (Endorser)         : >= {p98_eig:.6f}")
-    print(f"    - P95 Out_Degree  (Active Amplifier) : >= {p95_out:.1f}")
-    print(f"    - P95 Post_Count  (Initiator)        : >= {p95_post:.1f}")
-
-    def tentukan_peran(row):
-        if row['KOL_Score'] >= p99_kol and row['In_Degree'] >= 1:
-            return "Core KOL (Primary Hub)"
-        elif row['Betweenness'] >= p99_bet and row['Betweenness'] > 0:
-            return "Information Broker (Bridge)"
-        elif (row['PageRank'] >= p98_pr or row['Eigenvector'] >= p98_eig) and row['In_Degree'] >= 1:
-            return "Authority / Endorser"
-        elif row['Out_Degree'] >= p95_out or row['Post_Count'] >= p95_post:
-            return "Active Amplifier (Initiator)"
-        else:
-            return "Community Participant"
-
-    df_metrics['Peran_KOL'] = df_metrics.apply(tentukan_peran, axis=1)
-
-    # Urutkan berdasarkan KOL_Score tertinggi
+    # 7. URUTKAN BERDASARKAN KOL_SCORE TERTINGGI & KLASIFIKASI BERBASIS TOP-N
     df_sorted = df_metrics.sort_values(
         by=['KOL_Score', 'In_Degree', 'PageRank'], ascending=[False, False, False]
     ).reset_index(drop=True)
-    df_sorted.index += 1  # Ranking mulai dari 1
+    df_sorted.insert(0, 'Rank_KOL', range(1, len(df_sorted) + 1))
+
+    top10_comm_ids = list(range(min(10, len(sorted_comms))))
+    comm_leader_usernames = set()
+    for cid in top10_comm_ids:
+        sub_c = df_sorted[df_sorted['Community_ID'] == cid]
+        if not sub_c.empty:
+            comm_leader_usernames.add(sub_c.iloc[0]['Username'])
+
+    def tentukan_peran(row):
+        if row['Rank_KOL'] <= 15:
+            return "Top 15 Global KOL"
+        if row['Username'] in comm_leader_usernames:
+            return "Community Leader"
+        return "Regular Node / Participant"
+
+    df_sorted['Peran_KOL'] = df_sorted.apply(tentukan_peran, axis=1)
+
+    role_counts = df_sorted['Peran_KOL'].value_counts()
+    print("\n[*] Ringkasan Klasifikasi Peran KOL (Top-N, Community Leader khusus C0-C9):")
+    for lbl in ("Top 15 Global KOL", "Community Leader", "Regular Node / Participant"):
+        print(f"    - {lbl:<26}: {int(role_counts.get(lbl, 0)):,} akun")
 
     # 8. TAMPILKAN HASIL TOP 15 KOL GLOBAL
-    print("\n" + "=" * 125)
+    print("\n" + "=" * 130)
     print("                                   TOP 15 KEY OPINION LEADERS (EWM-TOPSIS RANKING)")
-    print("=" * 125)
+    print("=" * 130)
     show_cols = [
-        'Username', 'Community_ID', 'KOL_Score', 'In_Degree', 'PageRank',
+        'Rank_KOL', 'Username', 'Community_ID', 'KOL_Score', 'In_Degree', 'PageRank',
         'Betweenness', 'Eigenvector', 'Post_Count', 'followers_count', 'Peran_KOL'
     ]
-    print(df_sorted.head(15)[show_cols].to_string())
-    print("=" * 125)
+    print(df_sorted.head(15)[show_cols].to_string(index=False))
+    print("=" * 130)
 
     # Siapkan Sheet 2: Top 5 KOL di masing-masing dari 10 komunitas terbesar
-    top10_comm_ids = list(range(min(10, len(sorted_comms))))
     top_comm_rows = []
     for cid in top10_comm_ids:
         sub = df_sorted[df_sorted['Community_ID'] == cid].head(5).copy()
@@ -311,10 +295,10 @@ def calculate_kol_metrics():
     df_top_per_comm = pd.concat(top_comm_rows, ignore_index=True) if top_comm_rows else pd.DataFrame()
 
     # Tampilkan ringkasan Top 1 KOL tiap 10 komunitas terbesar di terminal
-    print("\n[*] Top Leader pada 10 Komunitas Terbesar (Louvain):")
+    print("\n[*] Top 1 KOL per Komunitas (10 Komunitas Terbesar C0-C9):")
     if not df_top_per_comm.empty:
         leaders = df_top_per_comm[df_top_per_comm['Rank_in_Community'] == 1][
-            ['Community_ID', 'Community_Size', 'Username', 'KOL_Score', 'In_Degree', 'Peran_KOL']
+            ['Community_ID', 'Community_Size', 'Rank_KOL', 'Username', 'KOL_Score', 'In_Degree', 'Peran_KOL']
         ]
         print(leaders.to_string(index=False))
 
@@ -332,7 +316,7 @@ def calculate_kol_metrics():
     ])
 
     with pd.ExcelWriter(output_excel, engine='openpyxl') as writer:
-        df_sorted.to_excel(writer, sheet_name='KOL Ranking Global', index_label='Rank')
+        df_sorted.to_excel(writer, sheet_name='KOL Ranking Global', index=False)
         df_top_per_comm.to_excel(writer, sheet_name='Top KOL per Community', index=False)
         summary_df.to_excel(writer, sheet_name='Summary & Weights', index=False, startrow=0)
         weights_df.to_excel(
