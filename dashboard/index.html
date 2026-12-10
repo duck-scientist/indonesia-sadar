@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dashboard Analisis Jaringan & Sentimen #IndonesiaSadar</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">IS</div>
+      <div>
+        <h1>Dashboard SNA, KOL & Multi-LLM Sentimen — #IndonesiaSadar</h1>
+        <p id="metaSubtitle">Memuat ringkasan data...</p>
+      </div>
+    </div>
+    <nav class="nav-pills">
+      <a class="nav-link" href="#sec-overview">Ringkasan</a>
+      <a class="nav-link" href="#sec-network">Jaringan & Komunitas</a>
+      <a class="nav-link" href="#sec-kol">KOL & Sentralitas</a>
+      <a class="nav-link" href="#sec-temporal">Dinamika Temporal</a>
+      <a class="nav-link" href="#sec-sentiment">Sentimen & Multi-LLM</a>
+      <a class="nav-link" href="#sec-inspector">Audit Tweet</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- 1. RINGKASAN EKSEKUTIF -->
+    <section class="section-block" id="sec-overview">
+      <div class="section-header">
+        <h2>1. Ringkasan Eksekutif</h2>
+        <span>Korpus #IndonesiaSadar, #SadarDipalak, #SadarDibakar, #SadarDimiskinkan</span>
+      </div>
+
+      <div class="kpi-grid" id="overviewKpis"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Komposisi Jenis Interaksi Jaringan</h3>
+              <p class="card-sub">Perbandingan amplifikasi (Retweet) vs percakapan langsung (Reply, Quote, Mention)</p>
+            </div>
+          </div>
+          <div class="chart-box" id="chartInteractionDonut"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Distribusi Sentimen Global (7.575 Tweet Asli)</h3>
+              <p class="card-sub">Majority Voting 3 LLM Independen (Groq Qwen 3.8, Google Gemini 3.5, OpenRouter Nemotron)</p>
+            </div>
+          </div>
+          <div class="chart-box" id="chartGlobalSentiment"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. JARINGAN & KOMUNITAS -->
+    <section class="section-block" id="sec-network">
+      <div class="section-header">
+        <h2>2. Peta Jaringan & Interaksi Antar-Komunitas (SNA)</h2>
+        <span>Louvain Modularity (Q = 0,4763) • 39 Komunitas</span>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Interactive Network Explorer</h3>
+            <p class="card-sub">Scroll untuk zoom, drag untuk geser, klik simpul akun untuk melihat metrik & koneksi terdekat</p>
+          </div>
+          <div class="controls">
+            <div class="pill-group" id="netModeGroup">
+              <button class="pill-btn active" data-mode="backbone">Backbone (378 node)</button>
+              <button class="pill-btn" data-mode="galaxy">Galaxy (4.250 node)</button>
+            </div>
+            <div class="pill-group" id="netColorGroup">
+              <button class="pill-btn active" data-color="comm">Warna: Komunitas</button>
+              <button class="pill-btn" data-color="sent">Warna: Sentimen</button>
+            </div>
+            <select id="netCommFilter">
+              <option value="all">Semua Komunitas</option>
+            </select>
+            <label style="font-size:12px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input type="checkbox" id="netBridgeOnly" /> Hanya Jembatan (Bridge)
+            </label>
+            <input type="search" id="netSearch" placeholder="Cari @username..." />
+            <button class="btn" id="netResetBtn">Reset Zoom</button>
+          </div>
+        </div>
+
+        <div class="grid-2-1">
+          <div class="network-wrap">
+            <canvas id="networkCanvas"></canvas>
+            <div class="net-overlay">
+              <button class="btn" id="netZoomIn">+</button>
+              <button class="btn" id="netZoomOut">-</button>
+            </div>
+            <div class="net-legend" id="netLegend"></div>
+          </div>
+
+          <div class="node-inspector" id="nodeInspector">
+            <h3 style="margin:0 0 6px;font-size:14px;">Inspektor Simpul (Node)</h3>
+            <p style="margin:0;font-size:12px;color:var(--text-muted);">
+              Klik salah satu titik akun pada peta jaringan untuk melihat skor KOL, peran Top-N, sentimen dominan, dan relasi terkuatnya.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. KEY OPINION LEADERS -->
+    <section class="section-block" id="sec-kol">
+      <div class="section-header">
+        <h2>3. Key Opinion Leaders (EWM-TOPSIS & Peran Top-N)</h2>
+        <span id="ewmSubtitle">Bobot EWM: In-Degree (25,55%) • Betweenness (25,35%) • PageRank (21,20%) • Eigenvector (20,74%) • Post Count (7,16%)</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Ranking KOL Global (EWM-TOPSIS)</h3>
+              <p class="card-sub">Skor kedekatan relatif (0–100) dari 5 metrik sentralitas</p>
+            </div>
+            <div class="pill-group" id="kolTopNGroup">
+              <button class="pill-btn active" data-n="10">Top 10</button>
+              <button class="pill-btn" data-n="15">Top 15</button>
+              <button class="pill-btn" data-n="25">Top 25</button>
+            </div>
+          </div>
+          <div class="chart-box" id="chartTopKol"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Leaderboard Top 100 KOL & Top 5 per Komunitas</h3>
+              <p class="card-sub">Klik header kolom untuk mengurutkan, atau filter peran Top-N / komunitas</p>
+            </div>
+            <div class="controls">
+              <select id="kolCommSelect"><option value="all">Semua (Top 100 Global)</option></select>
+              <select id="kolRoleFilter">
+                <option value="all">Semua Peran</option>
+                <option value="Top 15 Global KOL">Top 15 Global KOL</option>
+                <option value="Community Leader">Community Leader</option>
+                <option value="Regular Node / Participant">Regular Node / Participant</option>
+              </select>
+              <input type="search" id="kolSearch" placeholder="Cari @username..." />
+            </div>
+          </div>
+          <div class="table-wrap" id="kolGlobalTable"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. DINAMIKA TEMPORAL -->
+    <section class="section-block" id="sec-temporal">
+      <div class="section-header">
+        <h2>4. Dinamika Temporal & Pergeseran Aktor</h2>
+        <span>Periode Aktif: 27 Oktober – 1 November 2026 (3 Window @ 2 Hari)</span>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Linimasa Volume Percakapan (Tweet Asli vs Retweet)</h3>
+            <p class="card-sub">Menunjukkan titik ledakan isu dan gelombang kedua percakapan (WIB)</p>
+          </div>
+          <div class="pill-group" id="timeGranGroup">
+            <button class="pill-btn active" data-gran="daily">Harian (20 Okt–1 Nov)</button>
+            <button class="pill-btn" data-gran="hourly">Per Jam (27 Okt–1 Nov)</button>
+          </div>
+        </div>
+        <div class="chart-box" id="chartTimeline"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Evolusi 3 Jendela Waktu & Modularitas (Q)</h3>
+              <p class="card-sub">Jaringan menyusut namun semakin terpolarisasi (Q naik 0,5042 → 0,6983)</p>
+            </div>
+          </div>
+          <div class="chart-box" id="chartWindowEvo"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Pergeseran Peringkat Top 5 KOL Antar-Window</h3>
+              <p class="card-sub">Transisi aktor utama: @bemuiofficial (W1) → @poconggaib (W2) → @yoon_nakyum (W3)</p>
+            </div>
+          </div>
+          <div class="chart-box" id="chartBumpKol"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Tren Sentimen Harian Tweet Asli</h3>
+            <p class="card-sub">Dinamika polaritas Positif, Netral, dan Negatif sepanjang rentang pengamatan</p>
+          </div>
+        </div>
+        <div class="chart-box" id="chartDailySentiment"></div>
+      </div>
+    </section>
+
+    <!-- 5. SENTIMEN & MULTI-LLM -->
+    <section class="section-block" id="sec-sentiment">
+      <div class="section-header">
+        <h2>5. Sentimen Komunitas & Reliabilitas Multi-LLM</h2>
+        <span>3 Anotator Independen • Fleiss' Kappa κ = 0,7228 (Substantial Agreement)</span>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Distribusi Sentimen pada 10 Komunitas Terbesar</h3>
+            <p class="card-sub">Klik salah satu komunitas atau segmen untuk memfilter Audit Tweet di bawah</p>
+          </div>
+        </div>
+        <div class="chart-box" id="chartCommSentiment"></div>
+      </div>
+    </section>
+
+    <!-- 6. AUDIT TWEET -->
+    <section class="section-block" id="sec-inspector">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Audit Tweet, Viralitas & Label 3-LLM (7.575 Tweet Asli)</h3>
+            <p class="card-sub">Inspeksi teks cuitan paling viral, perbedaan label antar LLM, maupun 90 kasus seri 1–1–1</p>
+          </div>
+          <div class="controls">
+            <select id="twCommFilter"><option value="all">Semua Komunitas</option></select>
+            <select id="twSentFilter">
+              <option value="all">Semua Sentimen Final</option>
+              <option value="Negatif">Negatif</option>
+              <option value="Netral">Netral</option>
+              <option value="Positif">Positif</option>
+            </select>
+            <select id="twAgreeFilter">
+              <option value="all">Semua Kesepakatan</option>
+              <option value="tie">Hanya Kasus Seri 1–1–1 (90 tweet)</option>
+              <option value="disagree">Ada Perbedaan (2/3 atau 1–1–1)</option>
+              <option value="unanimous">Kesepakatan Bulat (3/3)</option>
+            </select>
+            <select id="twSort">
+              <option value="likes">Urut: Likes Tertinggi</option>
+              <option value="rt">Urut: Retweet Tertinggi</option>
+              <option value="views">Urut: Views Tertinggi</option>
+              <option value="recent">Urut: Terbaru</option>
+            </select>
+            <input type="search" id="twSearch" placeholder="Cari teks atau @username..." />
+          </div>
+        </div>
+        <div id="twCountInfo" style="font-size:12px;color:var(--text-muted);margin-bottom:8px;"></div>
+        <div class="table-wrap" id="tweetInspectorTable"></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="tooltip" id="tooltip"></div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
